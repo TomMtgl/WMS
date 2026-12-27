@@ -1,0 +1,455 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ───────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  ARMADOR
+  VALIDADOR
+  EXPORTADOR
+  ADMIN
+}
+
+enum OrderStatus {
+  CREADO
+  EN_ARMADO
+  REVISION_DEPOSITO
+  CONTROL_LINEA
+  EXPORTADO_TRILAY
+  CANCELADO
+}
+
+enum QualityStatus {
+  OK
+  NO_OK
+}
+
+enum InventoryTxType {
+  RECEIPT
+  DISPATCH_LINEA
+  TRANSFER
+  ADJUSTMENT
+}
+
+enum StorageUnitType {
+  RACK
+  CANTILEVER
+  OTHER
+}
+
+/// Geometry on the floor map (codes are always letter-prefixed, e.g. P1).
+enum AisleOrientation {
+  VERTICAL
+  HORIZONTAL
+}
+
+// ─── Auth / Users ────────────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  role         UserRole @default(ARMADOR)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  orders               Order[]
+  inventoryTransactions InventoryTransaction[]
+
+  @@map("users")
+}
+
+// ─── Location hierarchy (5 levels) ───────────────────────────────────────────
+// Warehouse -> ZoneLevel -> Aisle -> StorageUnit -> LocationShelf
+
+model Warehouse {
+  id        String   @id @default(cuid())
+  code      String   @unique
+  name      String
+  active    Boolean  @default(true)
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  zoneLevels      ZoneLevel[]
+  defaultSupplies Supply[]    @relation("SupplyDefaultWarehouse")
+
+  @@index([sortOrder])
+  @@map("warehouses")
+}
+
+model ZoneLevel {
+  id          String   @id @default(cuid())
+  warehouseId String
+  code        String
+  name        String
+  sortOrder   Int      @default(0)
+  active      Boolean  @default(true)
+  mapWidth    Int      @default(1000)
+  mapHeight   Int      @default(600)
+  /// Floor plan entrance / exit (null = not placed)
+  entranceX   Float?
+  entranceY   Float?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  warehouse       Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  aisles          Aisle[]
+  defaultSupplies Supply[]  @relation("SupplyDefaultZoneLevel")
+
+  @@unique([warehouseId, code])
+  @@index([warehouseId, sortOrder])
+  @@map("zone_levels")
+}
+
+model Aisle {
+  id          String           @id @default(cuid())
+  zoneLevelId String
+  code        String
+  name        String
+  sortOrder   Int              @default(0)
+  active      Boolean          @default(true)
+  orientation AisleOrientation @default(VERTICAL)
+  /// Schematic map band (null = not placed on floor plan yet)
+  mapX        Float?
+  mapY        Float?
+  mapW        Float            @default(80)
+  mapH        Float            @default(400)
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  zoneLevel       ZoneLevel     @relation(fields: [zoneLevelId], references: [id], onDelete: Cascade)
+  storageUnits    StorageUnit[]
+  defaultSupplies Supply[]      @relation("SupplyDefaultAisle")
+
+  @@unique([zoneLevelId, code])
+  @@index([zoneLevelId, sortOrder])
+  @@map("aisles")
+}
+
+model StorageUnit {
+  id        String          @id @default(cuid())
+  aisleId   String
+  code      String
+  name      String
+  unitType  StorageUnitType @default(RACK)
+  sortOrder Int             @default(0)
+  active    Boolean         @default(true)
+  /// Schematic map position (null = not placed on floor plan yet)
+  mapX      Float?
+  mapY      Float?
+  mapW      Float           @default(40)
+  mapH      Float           @default(80)
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  aisle           Aisle           @relation(fields: [aisleId], references: [id], onDelete: Cascade)
+  shelves         LocationShelf[]
+  defaultSupplies Supply[]        @relation("SupplyDefaultStorageUnit")
+
+  @@unique([aisleId, code])
+  @@index([aisleId, sortOrder])
+  @@map("storage_units")
+}
+
+model LocationShelf {
+  id            String   @id @default(cuid())
+  storageUnitId String
+  code          String
+  /// Unique scannable code e.g. ALM01-PISO1-PAS03-RACK08-NIV02
+  fullCode      String   @unique
+  sortOrder     Int      @default(0)
+  active        Boolean  @default(true)
+
+  /// Denormalized pick-path sort keys (O(1) route ordering)
+  warehouseSort Int @default(0)
+  zoneSort      Int @default(0)
+  aisleSort     Int @default(0)
+  unitSort      Int @default(0)
+  shelfSort     Int @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  storageUnit StorageUnit @relation(fields: [storageUnitId], references: [id], onDelete: Cascade)
+
+  inventories              LocationInventory[]
+  defaultSupplies          Supply[]              @relation("SupplyDefaultShelf")
+  orderItems               OrderItem[]           @relation("OrderItemPickShelf")
+  orderItemAllocations     OrderItemAllocation[]
+  transactionsFrom         InventoryTransaction[] @relation("TxFromShelf")
+  transactionsTo           InventoryTransaction[] @relation("TxToShelf")
+
+  @@unique([storageUnitId, code])
+  @@index([fullCode])
+  @@index([warehouseSort, zoneSort, aisleSort, unitSort, shelfSort])
+  @@map("location_shelves")
+}
+
+// ─── Master data: Line / Supply / BOM ────────────────────────────────────────
+
+model Line {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  bomItems BomItem[]
+  orders   Order[]
+
+  @@map("lines")
+}
+
+model Supply {
+  id                     String   @id @default(cuid())
+  sku                    String   @unique
+  supplierCode           String?
+  name                   String
+  unit                   String
+  description            String?
+  isVariable             Boolean  @default(false)
+  defaultLot             String?
+  trilayUnit             String?
+  trilayConversionFactor Decimal  @default(1) @db.Decimal(18, 6)
+  active                 Boolean  @default(true)
+
+  // Excel "sku" sheet attributes
+  rubro        String?
+  proveedor    String?
+  codTrilay2   String?
+  codVtxFull   String?
+  responsable  String?
+  costo        Decimal? @db.Decimal(18, 6)
+  mon          String?
+  cantXBulto   Decimal? @db.Decimal(18, 6)
+  um2          String?
+  masterBox    String?
+  nombreVtx    String?
+  pto3         String?
+  condicion    String?
+  clase        String?
+  linea        String?
+  tipo         String?
+  estado       String?
+  ncm          String?
+
+  defaultWarehouseId   String?
+  defaultZoneLevelId   String?
+  defaultAisleId       String?
+  defaultStorageUnitId String?
+  defaultLocationShelfId String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  defaultWarehouse   Warehouse?     @relation("SupplyDefaultWarehouse", fields: [defaultWarehouseId], references: [id], onDelete: SetNull)
+  defaultZoneLevel   ZoneLevel?     @relation("SupplyDefaultZoneLevel", fields: [defaultZoneLevelId], references: [id], onDelete: SetNull)
+  defaultAisle       Aisle?         @relation("SupplyDefaultAisle", fields: [defaultAisleId], references: [id], onDelete: SetNull)
+  defaultStorageUnit StorageUnit?   @relation("SupplyDefaultStorageUnit", fields: [defaultStorageUnitId], references: [id], onDelete: SetNull)
+  defaultLocationShelf LocationShelf? @relation("SupplyDefaultShelf", fields: [defaultLocationShelfId], references: [id], onDelete: SetNull)
+
+  bomItems              BomItem[]
+  suppliers             SupplySupplier[]
+  inventories           LocationInventory[]
+  orderItems            OrderItem[]
+  inventoryTransactions InventoryTransaction[]
+
+  @@index([sku])
+  @@index([name])
+  @@index([supplierCode])
+  @@index([defaultLot])
+  @@map("supplies")
+}
+
+model SupplySupplier {
+  id          String   @id @default(cuid())
+  supplyId    String
+  proveedor   String
+  codProv     String?
+  codVtxFull  String?
+  responsable String?
+  costo       Decimal? @db.Decimal(18, 6)
+  mon         String?
+  cantXBulto  Decimal? @db.Decimal(18, 6)
+  um2         String?
+  masterBox   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  supply Supply @relation(fields: [supplyId], references: [id], onDelete: Cascade)
+
+  @@unique([supplyId, proveedor])
+  @@index([supplyId])
+  @@index([proveedor])
+  @@map("supply_suppliers")
+}
+
+model BomItem {
+  id           String  @id @default(cuid())
+  lineId       String
+  supplyId     String
+  baseQuantity Decimal @db.Decimal(18, 6)
+
+  line   Line   @relation(fields: [lineId], references: [id], onDelete: Cascade)
+  supply Supply @relation(fields: [supplyId], references: [id], onDelete: Restrict)
+
+  @@unique([lineId, supplyId])
+  @@index([supplyId])
+  @@map("bom_items")
+}
+
+// ─── Inventory & traceability ────────────────────────────────────────────────
+
+model LocationInventory {
+  id              String  @id @default(cuid())
+  supplyId        String
+  locationShelfId String
+  lotNumber       String  @default("")
+  proveedor       String  @default("")
+  quantity        Decimal @db.Decimal(18, 6)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  supply        Supply        @relation(fields: [supplyId], references: [id], onDelete: Cascade)
+  locationShelf LocationShelf @relation(fields: [locationShelfId], references: [id], onDelete: Cascade)
+
+  @@unique([supplyId, locationShelfId, lotNumber, proveedor])
+  @@index([locationShelfId, supplyId])
+  @@index([supplyId, lotNumber])
+  @@index([lotNumber])
+  @@index([proveedor])
+  @@map("location_inventories")
+}
+
+model InventoryTransaction {
+  id                 String          @id @default(cuid())
+  type               InventoryTxType
+  supplyId           String
+  fromLocationShelfId String?
+  toLocationShelfId   String?
+  quantity           Decimal         @db.Decimal(18, 6)
+  lotNumber          String?
+  orderId            String?
+  userId             String
+  metadata           Json?
+  createdAt          DateTime        @default(now())
+
+  supply             Supply         @relation(fields: [supplyId], references: [id], onDelete: Restrict)
+  fromLocationShelf  LocationShelf? @relation("TxFromShelf", fields: [fromLocationShelfId], references: [id], onDelete: SetNull)
+  toLocationShelf    LocationShelf? @relation("TxToShelf", fields: [toLocationShelfId], references: [id], onDelete: SetNull)
+  order              Order?         @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  user               User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([supplyId, createdAt])
+  @@index([orderId])
+  @@index([type, createdAt])
+  @@map("inventory_transactions")
+}
+
+// ─── Orders ──────────────────────────────────────────────────────────────────
+
+model Order {
+  id               String      @id @default(cuid())
+  lineId           String
+  createdByUserId  String
+  startedArmadoAt  DateTime?
+  status           OrderStatus @default(CREADO)
+  isPartial        Boolean     @default(false)
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  line      Line  @relation(fields: [lineId], references: [id], onDelete: Restrict)
+  createdBy User  @relation(fields: [createdByUserId], references: [id], onDelete: Restrict)
+  items     OrderItem[]
+  inventoryTransactions InventoryTransaction[]
+
+  @@index([status, createdAt])
+  @@index([lineId])
+  @@index([createdByUserId])
+  @@map("orders")
+}
+
+model OrderItem {
+  id                      String         @id @default(cuid())
+  orderId                 String
+  supplyId                String
+  requestedQuantity       Decimal        @db.Decimal(18, 6)
+  deliveredQuantity       Decimal?       @db.Decimal(18, 6)
+  depotReviewQuantity     Decimal?       @db.Decimal(18, 6)
+  finalLineControlQuantity Decimal?      @db.Decimal(18, 6)
+  qualityStatus           QualityStatus?
+  observations            String?
+
+  /// Snapshot pick location + sort keys for stable walking route
+  pickLocationShelfId String?
+  pickWarehouseSort   Int      @default(0)
+  pickZoneSort        Int      @default(0)
+  pickAisleSort       Int      @default(0)
+  pickUnitSort        Int      @default(0)
+  pickShelfSort       Int      @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  order             Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  supply            Supply         @relation(fields: [supplyId], references: [id], onDelete: Restrict)
+  pickLocationShelf LocationShelf? @relation("OrderItemPickShelf", fields: [pickLocationShelfId], references: [id], onDelete: SetNull)
+  rolls             OrderItemRoll[]
+  allocations       OrderItemAllocation[]
+
+  @@index([orderId])
+  @@index([supplyId])
+  @@index([pickWarehouseSort, pickZoneSort, pickAisleSort, pickUnitSort, pickShelfSort])
+  @@map("order_items")
+}
+
+/// Quantity taken from a specific shelf (supports multi-rack picks).
+model OrderItemAllocation {
+  id                String  @id @default(cuid())
+  orderItemId       String
+  locationShelfId   String
+  quantity          Decimal @db.Decimal(18, 6)
+  pickWarehouseSort Int     @default(0)
+  pickZoneSort      Int     @default(0)
+  pickAisleSort     Int     @default(0)
+  pickUnitSort      Int     @default(0)
+  pickShelfSort     Int     @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orderItem     OrderItem     @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  locationShelf LocationShelf @relation(fields: [locationShelfId], references: [id], onDelete: Restrict)
+
+  @@unique([orderItemId, locationShelfId])
+  @@index([locationShelfId])
+  @@map("order_item_allocations")
+}
+
+model OrderItemRoll {
+  id             String   @id @default(cuid())
+  orderItemId    String
+  rollIndex      Int
+  requestedVal   Decimal  @db.Decimal(18, 6)
+  armadoVal      Decimal? @db.Decimal(18, 6)
+  depotReviewVal Decimal? @db.Decimal(18, 6)
+  lineControlVal Decimal? @db.Decimal(18, 6)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orderItem OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+
+  @@unique([orderItemId, rollIndex])
+  @@map("order_item_rolls")
+}

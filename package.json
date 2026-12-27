@@ -1,0 +1,23 @@
+{
+  "name": "wms",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "lint": "turbo run lint",
+    "db:generate": "pnpm --filter @wms/api prisma:generate",
+    "db:migrate": "pnpm --filter @wms/api prisma:migrate",
+    "db:studio": "pnpm --filter @wms/api prisma:studio",
+    "db:seed": "pnpm --filter @wms/api prisma:seed",
+    "demo:smoke": "node scripts/demo-smoke.mjs"
+  },
+  "devDependencies": {
+    "turbo": "^2.3.3",
+    "typescript": "^5.7.2"
+  },
+  "dependencies": {
+    "@neon/config": "^1.8.4",
+    "@neon/env": "^1.5.1"
+  }
+}
